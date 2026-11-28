@@ -7,7 +7,9 @@ MODELS = [
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
     "gemini-1.5-flash",
+    "gemini-1.5-flash-8b",
 ]
+
 SYSTEM_PROMPT = (
     "Отвечай простым текстом без форматирования: без звёздочек, решёток, "
     "знаков доллара, LaTeX и Markdown. Будь кратким и понятным."
@@ -19,23 +21,26 @@ def gemini(text):
         "contents": [{"parts": [{"text": text}]}],
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1024}
     }
-    headers = {"x-goog-api-key": GEMINI_KEY}
 
     for model in MODELS:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={GEMINI_KEY}"
+            f"{model}:generateContent"
         )
-        try:
-            r = requests.post(url, json=body, headers=headers, timeout=30)
-            data = r.json()
-            if "error" in data:
-                print(f"Model {model} error: {data['error']['message']}")
+        for headers in [
+            {"Authorization": f"Bearer {GEMINI_KEY}"},
+            {"x-goog-api-key": GEMINI_KEY},
+        ]:
+            try:
+                r = requests.post(url, json=body, headers=headers, timeout=30)
+                data = r.json()
+                if "error" in data:
+                    print(f"Model {model} error: {data['error']['message']}")
+                    continue
+                return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            except Exception as e:
+                print(f"Model {model} exception: {e}")
                 continue
-            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        except Exception as e:
-            print(f"Model {model} exception: {e}")
-            continue
 
     raise RuntimeError("Все модели недоступны")
 
