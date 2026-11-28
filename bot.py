@@ -4,11 +4,10 @@ BOT_TOKEN  = os.environ["BOT_TOKEN"]
 GEMINI_KEY = os.environ["GEMINI_KEY"]
 
 MODELS = [
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
     "gemini-1.5-flash",
-    "gemini-1.5-flash-latest",
-    "gemini-1.0-pro",
 ]
-
 SYSTEM_PROMPT = (
     "Отвечай простым текстом без форматирования: без звёздочек, решёток, "
     "знаков доллара, LaTeX и Markdown. Будь кратким и понятным."
