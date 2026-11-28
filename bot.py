@@ -3,27 +3,42 @@ import os, time, requests
 BOT_TOKEN  = os.environ["BOT_TOKEN"]
 GEMINI_KEY = os.environ["GEMINI_KEY"]
 
+MODELS = [
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-latest",
+    "gemini-1.0-pro",
+]
+
 SYSTEM_PROMPT = (
     "Отвечай простым текстом без форматирования: без звёздочек, решёток, "
     "знаков доллара, LaTeX и Markdown. Будь кратким и понятным."
 )
 
 def gemini(text):
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-3.8-flash:generateContent?key={GEMINI_KEY}"
-    )
     body = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"parts": [{"text": text}]}],
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1024}
     }
     headers = {"x-goog-api-key": GEMINI_KEY}
-    r = requests.post(url, json=body, headers=headers, timeout=30)
-    data = r.json()
-    if "error" in data:
-        raise RuntimeError(data["error"]["message"])
-    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+    for model in MODELS:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent?key={GEMINI_KEY}"
+        )
+        try:
+            r = requests.post(url, json=body, headers=headers, timeout=30)
+            data = r.json()
+            if "error" in data:
+                print(f"Model {model} error: {data['error']['message']}")
+                continue
+            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        except Exception as e:
+            print(f"Model {model} exception: {e}")
+            continue
+
+    raise RuntimeError("Все модели недоступны")
 
 def send(chat_id, text):
     requests.post(
@@ -57,16 +72,12 @@ def main():
                 elif text.startswith("/help"):
                     send(chat_id, "Просто напиши вопрос и я отвечу. Powered by Google Gemini.")
                 else:
-                    for attempt in range(3):
-                        try:
-                            answer = gemini(text)
-                            send(chat_id, answer)
-                            break
-                        except Exception as e:
-                            if attempt < 2:
-                                time.sleep(5)
-                            else:
-                                send(chat_id, "Gemini сейчас перегружен, попробуй через минуту.")
+                    try:
+                        answer = gemini(text)
+                        send(chat_id, answer)
+                    except Exception as e:
+                        print(f"Gemini error: {e}")
+                        send(chat_id, "Не удалось получить ответ. Попробуй ещё раз через минуту.")
         except Exception as e:
             print(f"Error: {e}")
             time.sleep(5)
