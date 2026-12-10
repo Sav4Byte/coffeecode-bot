@@ -1,10 +1,25 @@
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler
 import requests
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
+REDIS_URL = (
+    os.environ.get("KV_REST_API_URL")
+    or os.environ.get("UPSTASH_REDIS_REST_URL")
+    or ""
+).strip().rstrip("/")
+REDIS_TOKEN = (
+    os.environ.get("KV_REST_API_TOKEN")
+    or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+    or ""
+).strip()
+
+FREE_DAILY_LIMIT = 5
+DAY_SECONDS = 24 * 3600
+STAR_PRICE = 1
 
 MODELS = [
     "gemini-4-hydrogen",
@@ -17,6 +32,76 @@ SYSTEM_PROMPT = (
     "Отвечай простым текстом без форматирования: без звёздочек, решёток, "
     "знаков доллара, LaTeX и Markdown. Будь кратким и понятным."
 )
+
+
+def redis_cmd(*args):
+    if not REDIS_URL or not REDIS_TOKEN:
+        raise RuntimeError("Redis не настроен")
+    r = requests.post(
+        REDIS_URL,
+        headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
+        json=list(args),
+        timeout=10,
+    ).json()
+    if "error" in r:
+        raise RuntimeError(r["error"])
+    return r.get("result")
+
+
+def redis_pipeline(commands):
+    if not REDIS_URL or not REDIS_TOKEN:
+        raise RuntimeError("Redis не настроен")
+    res = requests.post(
+        f"{REDIS_URL}/pipeline",
+        headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
+        json=commands,
+        timeout=10,
+    ).json()
+    return [item.get("result") for item in res]
+
+
+def format_duration(seconds):
+    seconds = max(0, int(seconds))
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    if hours > 0:
+        return f"{hours} ч {minutes} мин"
+    return f"{max(1, minutes)} мин"
+
+
+def get_user_status(user_id):
+    now = int(time.time())
+    pro_raw, used_raw, ttl_raw = redis_pipeline([
+        ["GET", f"pro:{user_id}"],
+        ["GET", f"daily:{user_id}"],
+        ["TTL", f"daily:{user_id}"],
+    ])
+    pro_until = int(pro_raw) if pro_raw else 0
+    used = int(used_raw) if used_raw else 0
+    ttl = int(ttl_raw) if ttl_raw and int(ttl_raw) > 0 else 0
+    is_pro = pro_until > now
+    return is_pro, max(0, pro_until - now), used, ttl
+
+
+def record_free_usage(user_id):
+    key = f"daily:{user_id}"
+    count = int(redis_cmd("INCR", key))
+    if count == 1:
+        redis_cmd("EXPIRE", key, DAY_SECONDS)
+    return count
+
+
+def grant_pro_24h(user_id, charge_id=""):
+    if charge_id:
+        tx_set = redis_cmd("SET", f"paid_tx:{charge_id}", "1", "NX", "EX", 7 * DAY_SECONDS)
+        if tx_set is None:
+            return None
+    now = int(time.time())
+    cur_raw = redis_cmd("GET", f"pro:{user_id}")
+    cur = int(cur_raw) if cur_raw else 0
+    new_until = max(now, cur) + DAY_SECONDS
+    redis_cmd("SET", f"pro:{user_id}", str(new_until), "EX", (new_until - now) + DAY_SECONDS)
+    return new_until - now
 
 
 def extract_text(data):
@@ -82,14 +167,123 @@ def gemini(text):
     raise RuntimeError(" | ".join(errors) or "Нет доступных моделей")
 
 
+def tg_post(method, payload):
+    return requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+        json=payload,
+        timeout=15,
+    ).json()
+
+
 def send(chat_id, text):
     if not text:
         text = "Пустой ответ."
-    requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={"chat_id": chat_id, "text": text[:4000]},
-        timeout=15,
-    )
+    tg_post("sendMessage", {"chat_id": chat_id, "text": text[:4000]})
+
+
+def send_invoice(chat_id, user_id, description):
+    tg_post("sendInvoice", {
+        "chat_id": chat_id,
+        "title": "Безлимит на 24 часа",
+        "description": description[:255],
+        "payload": f"pro_24h:{user_id}",
+        "currency": "XTR",
+        "prices": [{"label": "24 часа безлимита", "amount": STAR_PRICE}],
+    })
+
+
+def handle_message(msg):
+    chat_id = msg.get("chat", {}).get("id")
+    user_id = msg.get("from", {}).get("id") or chat_id
+    name = msg.get("from", {}).get("first_name", "друг")
+    if not chat_id:
+        return
+
+    if "successful_payment" in msg:
+        sp = msg["successful_payment"]
+        if sp.get("currency") == "XTR" and sp.get("total_amount", 0) >= STAR_PRICE:
+            rem = grant_pro_24h(user_id, sp.get("telegram_payment_charge_id", ""))
+            if rem is not None:
+                send(
+                    chat_id,
+                    f"Оплата {STAR_PRICE} ⭐ прошла! Безлимитный доступ активен на {format_duration(rem)}.",
+                )
+        return
+
+    text = msg.get("text", "")
+    if not text:
+        return
+
+    if text.startswith("/start") or text.startswith("/help"):
+        send(
+            chat_id,
+            f"Привет, {name}! Я AI-бот на базе Google Gemini.\n"
+            f"Бесплатно: {FREE_DAILY_LIMIT} вопросов каждые 24 часа.\n"
+            f"Безлимит на 24 часа: {STAR_PRICE} ⭐\n\n"
+            "Команды:\n"
+            "/status — остаток лимита\n"
+            "/buy — купить безлимит на 24 часа",
+        )
+        return
+
+    if text.startswith("/status"):
+        if not REDIS_URL or not REDIS_TOKEN:
+            send(chat_id, "База лимитов пока не подключена.")
+            return
+        is_pro, pro_rem, used, ttl = get_user_status(user_id)
+        if is_pro:
+            send(chat_id, f"Безлимит активен ещё {format_duration(pro_rem)}.")
+        else:
+            left = max(0, FREE_DAILY_LIMIT - used)
+            extra = f"\nОбновление лимита через {format_duration(ttl)}." if ttl else ""
+            send(
+                chat_id,
+                f"Осталось бесплатных вопросов: {left} из {FREE_DAILY_LIMIT}.{extra}\n"
+                f"Безлимит на 24 часа ({STAR_PRICE} ⭐): /buy",
+            )
+        return
+
+    if text.startswith("/buy"):
+        if not REDIS_URL or not REDIS_TOKEN:
+            send(chat_id, "Оплата временно недоступна: не подключена база данных.")
+            return
+        send_invoice(
+            chat_id,
+            user_id,
+            f"Открой безлимитные ответы AI на 24 часа всего за {STAR_PRICE} ⭐.",
+        )
+        return
+
+    has_redis = bool(REDIS_URL and REDIS_TOKEN)
+    is_pro = False
+    if has_redis:
+        is_pro, _, used, ttl = get_user_status(user_id)
+        if not is_pro and used >= FREE_DAILY_LIMIT:
+            wait_txt = f" Бесплатный лимит обновится через {format_duration(ttl)}." if ttl else ""
+            send_invoice(
+                chat_id,
+                user_id,
+                f"Дневной лимит ({FREE_DAILY_LIMIT} вопросов) исчерпан.{wait_txt} "
+                f"Продли безлимит на 24 часа за {STAR_PRICE} ⭐!",
+            )
+            return
+
+    try:
+        answer = gemini(text)
+    except Exception as e:
+        print(f"Gemini error: {e}")
+        send(chat_id, "Не удалось получить ответ. Попробуй ещё раз через минуту.")
+        return
+
+    if has_redis and not is_pro:
+        new_used = record_free_usage(user_id)
+        if new_used >= FREE_DAILY_LIMIT:
+            answer += (
+                f"\n\n(Это был {FREE_DAILY_LIMIT}-й бесплатный вопрос за 24 часа. "
+                f"Продлить на 24 часа за {STAR_PRICE} ⭐: /buy)"
+            )
+
+    send(chat_id, answer)
 
 
 class handler(BaseHTTPRequestHandler):
@@ -120,15 +314,14 @@ class handler(BaseHTTPRequestHandler):
         ).json()
 
         try:
-            ai_test = gemini("Ответь одним словом: Работаю")
-            ai_status = f"OK: {ai_test}"
+            redis_status = f"OK: {redis_cmd('PING')}" if REDIS_URL and REDIS_TOKEN else "NOT CONFIGURED"
         except Exception as e:
-            ai_status = f"ERROR: {e}"
+            redis_status = f"ERROR: {e}"
 
         self._reply(200, {
             "telegram_webhook": tg,
             "webhook_url": webhook_url,
-            "gemini_test": ai_status,
+            "redis": redis_status,
         })
 
     def do_POST(self):
@@ -136,22 +329,20 @@ class handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length) if length > 0 else b"{}"
             upd = json.loads(raw.decode("utf-8"))
-            msg = upd.get("message", {})
-            text = msg.get("text", "")
-            chat_id = msg.get("chat", {}).get("id")
-            name = msg.get("from", {}).get("first_name", "друг")
 
-            if text and chat_id:
-                if text.startswith("/start"):
-                    send(chat_id, f"Привет, {name}! Я AI-бот на базе Google Gemini. Задай любой вопрос!")
-                elif text.startswith("/help"):
-                    send(chat_id, "Просто напиши вопрос и я отвечу. Powered by Google Gemini.")
-                else:
-                    try:
-                        send(chat_id, gemini(text))
-                    except Exception as e:
-                        print(f"Gemini error: {e}")
-                        send(chat_id, "Не удалось получить ответ. Попробуй ещё раз через минуту.")
+            if "pre_checkout_query" in upd:
+                pcq = upd["pre_checkout_query"]
+                ok = (
+                    bool(REDIS_URL and REDIS_TOKEN)
+                    and pcq.get("invoice_payload", "").startswith("pro_24h:")
+                    and pcq.get("currency") == "XTR"
+                )
+                payload = {"pre_checkout_query_id": pcq["id"], "ok": ok}
+                if not ok:
+                    payload["error_message"] = "Оплата сейчас недоступна, попробуй позже."
+                tg_post("answerPreCheckoutQuery", payload)
+            elif "message" in upd:
+                handle_message(upd["message"])
         except Exception as e:
             print(f"Webhook error: {e}")
 
