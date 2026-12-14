@@ -12,6 +12,9 @@ from docx import Document
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
+ADMIN_IDS = {
+    x.strip() for x in os.environ.get("ADMIN_ID", "").split(",") if x.strip()
+}
 REDIS_URL = (
     os.environ.get("KV_REST_API_URL")
     or os.environ.get("UPSTASH_REDIS_REST_URL")
@@ -39,6 +42,10 @@ SYSTEM_PROMPT = (
     "Отвечай простым текстом без форматирования: без звёздочек, решёток, "
     "знаков доллара, LaTeX и Markdown. Будь кратким и понятным."
 )
+
+
+def is_admin(user_id):
+    return str(user_id) in ADMIN_IDS
 
 
 def redis_cmd(*args):
@@ -449,6 +456,8 @@ def process_pdf(raw_bytes, user_prompt):
 
 
 def check_limit_or_invoice(chat_id, user_id):
+    if is_admin(user_id):
+        return True, True
     if not (REDIS_URL and REDIS_TOKEN):
         return True, False
     is_pro, _, used, ttl = get_user_status(user_id)
@@ -542,6 +551,10 @@ def handle_message(msg):
     if not text:
         return
 
+    if text.startswith("/myid"):
+        send(chat_id, f"Твой Telegram ID: {user_id}")
+        return
+
     if text.startswith("/start") or text.startswith("/help"):
         send(
             chat_id,
@@ -551,125 +564,16 @@ def handle_message(msg):
             f"Безлимит на 24 часа: {STAR_PRICE} ⭐\n\n"
             "Команды:\n"
             "/status — остаток лимита\n"
-            "/buy — купить безлимит на 24 часа",
+            "/buy — купить безлимит на 24 часа\n"
+            "/myid — узнать свой Telegram ID",
         )
         return
 
     if text.startswith("/status"):
+        if is_admin(user_id):
+            send(chat_id, f"Режим владельца: вечный безлимит активен.\nТвой ID: {user_id}")
+            return
         if not REDIS_URL or not REDIS_TOKEN:
-            send(chat_id, "База лимитов пока не подключена.")
+            send(chat_id, f"База лимитов пока не подключена.\nТвой ID: {user_id}")
             return
-        is_pro, pro_rem, used, ttl = get_user_status(user_id)
-        if is_pro:
-            send(chat_id, f"Безлимит активен ещё {format_duration(pro_rem)}.")
-        else:
-            left = max(0, FREE_DAILY_LIMIT - used)
-            extra = f"\nОбновление лимита через {format_duration(ttl)}." if ttl else ""
-            send(
-                chat_id,
-                f"Осталось бесплатных запросов: {left} из {FREE_DAILY_LIMIT}.{extra}\n"
-                f"Безлимит на 24 часа ({STAR_PRICE} ⭐): /buy",
-            )
-        return
-
-    if text.startswith("/buy"):
-        if not REDIS_URL or not REDIS_TOKEN:
-            send(chat_id, "Оплата временно недоступна: не подключена база данных.")
-            return
-        send_invoice(
-            chat_id,
-            user_id,
-            f"Открой безлимитные ответы AI на 24 часа всего за {STAR_PRICE} ⭐.",
-        )
-        return
-
-    allowed, is_pro = check_limit_or_invoice(chat_id, user_id)
-    if not allowed:
-        return
-
-    tg_post("sendChatAction", {"chat_id": chat_id, "action": "typing"})
-
-    try:
-        answer, _ = gemini(text)
-    except Exception as e:
-        print(f"Gemini error: {e}")
-        send(chat_id, "Не удалось получить ответ. Попробуй ещё раз через минуту.")
-        return
-
-    send(chat_id, answer)
-    mark_free_used(chat_id, user_id, is_pro)
-
-
-class handler(BaseHTTPRequestHandler):
-    def _reply(self, code, payload, content_type="application/json"):
-        self.send_response(code)
-        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
-        self.end_headers()
-        if isinstance(payload, (dict, list)):
-            payload = json.dumps(payload, ensure_ascii=False, indent=2)
-        self.wfile.write(payload.encode("utf-8"))
-
-    def do_GET(self):
-        if not BOT_TOKEN or not GEMINI_KEY:
-            self._reply(200, {
-                "ok": False,
-                "error": "Добавь BOT_TOKEN и GEMINI_KEY в Environment Variables на Vercel!",
-                "has_BOT_TOKEN": bool(BOT_TOKEN),
-                "has_GEMINI_KEY": bool(GEMINI_KEY),
-            })
-            return
-
-        host = self.headers.get("x-forwarded-host") or self.headers.get("host")
-        webhook_url = f"https://{host}/api/webhook"
-        tg = requests.get(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook",
-            params={"url": webhook_url, "drop_pending_updates": "true"},
-            timeout=10,
-        ).json()
-
-        redis_status = "NOT CONFIGURED"
-        if REDIS_URL and REDIS_TOKEN:
-            try:
-                redis_cmd("DEL", "fast_model")
-                redis_status = f"OK: {redis_cmd('PING')}"
-            except Exception as e:
-                redis_status = f"ERROR: {e}"
-
-        t0 = time.time()
-        try:
-            ans, model_used = gemini("Ответь одним словом: ОК")
-            ai_status = f"OK ({model_used}, {round(time.time() - t0, 2)}s): {ans}"
-        except Exception as e:
-            ai_status = f"ERROR: {e}"
-
-        self._reply(200, {
-            "telegram_webhook": tg,
-            "webhook_url": webhook_url,
-            "redis": redis_status,
-            "gemini_test": ai_status,
-            "docx_pdf_ready": True,
-        })
-
-    def do_POST(self):
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            upd = json.loads(raw.decode("utf-8"))
-
-            if "pre_checkout_query" in upd:
-                pcq = upd["pre_checkout_query"]
-                ok = (
-                    bool(REDIS_URL and REDIS_TOKEN)
-                    and pcq.get("invoice_payload", "").startswith("pro_24h:")
-                    and pcq.get("currency") == "XTR"
-                )
-                payload = {"pre_checkout_query_id": pcq["id"], "ok": ok}
-                if not ok:
-                    payload["error_message"] = "Оплата сейчас недоступна, попробуй позже."
-                tg_post("answerPreCheckoutQuery", payload)
-            elif "message" in upd:
-                handle_message(upd["message"])
-        except Exception as e:
-            print(f"Webhook error: {e}")
-
-        self._reply(200, {"ok": True})
+        is_pro,
