@@ -1,8 +1,14 @@
+import base64
+import html
+import io
 import json
 import os
+import re
 import time
 from http.server import BaseHTTPRequestHandler
+import pymupdf
 import requests
+from docx import Document
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
@@ -20,6 +26,7 @@ REDIS_TOKEN = (
 FREE_DAILY_LIMIT = 5
 DAY_SECONDS = 24 * 3600
 STAR_PRICE = 1
+MAX_FILE_BYTES = 10 * 1024 * 1024
 
 MODELS = [
     ("gemini-3.5-flash-lite", "minimal"),
@@ -133,25 +140,24 @@ def discover_models(headers):
         return []
 
 
-def call_model(model, level, text, headers):
-    gen_cfg = {"maxOutputTokens": 1024}
+def call_model(model, level, parts, headers, system_prompt, max_tokens=1024, timeout=15):
+    gen_cfg = {"maxOutputTokens": max_tokens}
     if level:
         gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
     body = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": [{"parts": [{"text": text}]}],
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"parts": parts}],
         "generationConfig": gen_cfg,
     }
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    r = requests.post(url, json=body, headers=headers, timeout=15)
-    data = r.json()
+    data = requests.post(url, json=body, headers=headers, timeout=timeout).json()
     if "error" in data and level and "thinking" in str(data["error"].get("message", "")).lower():
-        body["generationConfig"] = {"maxOutputTokens": 1024}
-        data = requests.post(url, json=body, headers=headers, timeout=15).json()
+        body["generationConfig"] = {"maxOutputTokens": max_tokens}
+        data = requests.post(url, json=body, headers=headers, timeout=timeout).json()
     return data
 
 
-def gemini(text):
+def gemini_parts(parts, system_prompt=SYSTEM_PROMPT, max_tokens=1024, timeout=15, force_low=False):
     headers = {"x-goog-api-key": GEMINI_KEY}
     errors = []
 
@@ -167,8 +173,9 @@ def gemini(text):
 
     def try_models(model_list):
         for model, level in model_list:
+            use_level = "low" if (force_low and level == "minimal") else level
             try:
-                data = call_model(model, level, text, headers)
+                data = call_model(model, use_level, parts, headers, system_prompt, max_tokens, timeout)
                 if "error" in data:
                     errors.append(f"{model}: {data['error'].get('message', data['error'])}")
                     continue
@@ -195,6 +202,10 @@ def gemini(text):
     raise RuntimeError(" | ".join(errors) or "Нет доступных моделей")
 
 
+def gemini(text):
+    return gemini_parts([{"text": text}])
+
+
 def tg_post(method, payload):
     return requests.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
@@ -209,6 +220,15 @@ def send(chat_id, text):
     tg_post("sendMessage", {"chat_id": chat_id, "text": text[:4000]})
 
 
+def send_document(chat_id, filename, file_bytes, mime_type, caption=""):
+    requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
+        data={"chat_id": chat_id, "caption": caption[:1024]},
+        files={"document": (filename, io.BytesIO(file_bytes), mime_type)},
+        timeout=30,
+    )
+
+
 def send_invoice(chat_id, user_id, description):
     tg_post("sendInvoice", {
         "chat_id": chat_id,
@@ -218,6 +238,282 @@ def send_invoice(chat_id, user_id, description):
         "currency": "XTR",
         "prices": [{"label": "24 часа безлимита", "amount": STAR_PRICE}],
     })
+
+
+def download_tg_file(file_id):
+    info = requests.get(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
+        params={"file_id": file_id},
+        timeout=15,
+    ).json()
+    if not info.get("ok"):
+        raise RuntimeError("Не удалось получить файл из Telegram")
+    file_path = info["result"]["file_path"]
+    resp = requests.get(
+        f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}",
+        timeout=30,
+    )
+    resp.raise_for_status()
+    return resp.content
+
+
+def parse_json_safe(raw):
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(cleaned[start:end + 1])
+    raise ValueError("JSON не найден")
+
+
+def process_docx(raw_bytes, user_prompt):
+    doc = Document(io.BytesIO(raw_bytes))
+    orig_paras = list(doc.paragraphs)
+    orig_tables = list(doc.tables)
+
+    lines = []
+    for i, p in enumerate(orig_paras[:250]):
+        txt = p.text.strip()
+        lines.append(f"[P{i}] {txt if txt else '<пустая строка>'}")
+
+    seen_cells = set()
+    for t_idx, table in enumerate(orig_tables[:30]):
+        for r_idx, row in enumerate(table.rows[:60]):
+            for c_idx, cell in enumerate(row.cells[:20]):
+                if id(cell._tc) in seen_cells:
+                    continue
+                seen_cells.add(id(cell._tc))
+                txt = cell.text.strip().replace("\n", " | ")
+                lines.append(f"[T{t_idx}_R{r_idx}_C{c_idx}] {txt if txt else '<пусто>'}")
+
+    doc_dump = "\n".join(lines)[:25000]
+    prompt = (
+        f"Запрос пользователя: {user_prompt}\n\n"
+        "Ниже структура Word-документа с индексами абзацев [P0], [P1]... и ячеек таблиц [T0_R0_C0]...\n"
+        "Выполни все задания внутри документа и верни ТОЛЬКО валидный JSON без Markdown:\n"
+        "{\n"
+        '  "replacements": {"P5": "заполненный текст", "T0_R1_C1": "ответ в ячейку"},\n'
+        '  "insert_after": {"P4": "Ответ на задание 1: ..."},\n'
+        '  "append_sections": [{"heading": "Вывод", "text": "..."}]\n'
+        "}\n"
+        "Правила:\n"
+        "- Если после задания есть <пустая строка> или поле для ответа, заполняй его в replacements.\n"
+        "- Если пустых мест нет, вставляй ответы сразу после вопроса в insert_after.\n"
+        "- Пиши обычным текстом без звёздочек, решёток и Markdown.\n\n"
+        f"Документ:\n{doc_dump}"
+    )
+
+    raw_answer, _ = gemini_parts(
+        [{"text": prompt}],
+        system_prompt="Ты аккуратно выполняешь задания прямо внутри Word-документов. Отвечай валидным JSON.",
+        max_tokens=8192,
+        timeout=55,
+        force_low=True,
+    )
+
+    applied = False
+    try:
+        edits = parse_json_safe(raw_answer)
+        for key, val in (edits.get("replacements") or {}).items():
+            m_cell = re.match(r"^T(\d+)_R(\d+)_C(\d+)$", str(key), re.IGNORECASE)
+            if m_cell:
+                ti, ri, ci = map(int, m_cell.groups())
+                if ti < len(orig_tables) and ri < len(orig_tables[ti].rows) and ci < len(orig_tables[ti].rows[ri].cells):
+                    orig_tables[ti].rows[ri].cells[ci].text = str(val)
+                    applied = True
+            else:
+                m_p = re.match(r"^P?(\d+)$", str(key), re.IGNORECASE)
+                if m_p:
+                    pi = int(m_p.group(1))
+                    if pi < len(orig_paras):
+                        orig_paras[pi].text = str(val)
+                        applied = True
+
+        for key, val in (edits.get("insert_after") or {}).items():
+            m_p = re.match(r"^P?(\d+)$", str(key), re.IGNORECASE)
+            if m_p:
+                pi = int(m_p.group(1))
+                if pi < len(orig_paras):
+                    for line in str(val).split("\n"):
+                        if line.strip():
+                            if pi + 1 < len(orig_paras):
+                                orig_paras[pi + 1].insert_paragraph_before(line)
+                            else:
+                                doc.add_paragraph(line)
+                            applied = True
+
+        for sec in (edits.get("append_sections") or []):
+            heading = str(sec.get("heading", "")).strip()
+            body_txt = str(sec.get("text", "")).strip()
+            if heading:
+                doc.add_heading(heading, level=2)
+                applied = True
+            if body_txt:
+                for line in body_txt.split("\n"):
+                    if line.strip():
+                        doc.add_paragraph(line)
+                applied = True
+    except Exception:
+        applied = False
+
+    if not applied:
+        doc.add_heading("Выполненные задания", level=2)
+        for line in raw_answer.split("\n"):
+            if line.strip():
+                doc.add_paragraph(line)
+
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def render_pdf_pages(answer_text):
+    paragraphs = []
+    for block in answer_text.split("\n"):
+        clean = block.strip()
+        if clean:
+            paragraphs.append(f"<p>{html.escape(clean)}</p>")
+
+    html_content = (
+        "<html><body>"
+        "<h2>Выполненные задания</h2>"
+        + "".join(paragraphs)
+        + "</body></html>"
+    )
+
+    archive = pymupdf.Archive()
+    css_fonts = ""
+    for font_code in ("figo", "notos"):
+        try:
+            css_fonts = pymupdf.css_for_pymupdf_font(font_code, name="ufont", archive=archive)
+            break
+        except Exception:
+            continue
+
+    css = css_fonts + """
+        body { font-family: "ufont", sans-serif; font-size: 11.5pt; line-height: 1.45; color: #111111; }
+        h2 { font-size: 15pt; color: #0b4f8a; margin-bottom: 10pt; }
+        p { margin: 0 0 7pt 0; }
+    """
+
+    buf = io.BytesIO()
+    mediabox = pymupdf.paper_rect("a4")
+    where = mediabox + (42, 42, -42, -42)
+    writer = pymupdf.DocumentWriter(buf)
+    story = pymupdf.Story(html=html_content, user_css=css, archive=archive)
+
+    more = True
+    while more:
+        device = writer.begin_page(mediabox)
+        more, _ = story.place(where)
+        story.draw(device)
+        writer.end_page()
+
+    writer.close()
+    buf.seek(0)
+    return pymupdf.open(stream=buf, filetype="pdf")
+
+
+def process_pdf(raw_bytes, user_prompt):
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    prompt = (
+        f"Запрос пользователя: {user_prompt}\n\n"
+        "Внимательно прочитай приложенный PDF-документ (все задания, вопросы, таблицы, формулы). "
+        "Выполни все задания подробно и по порядку. "
+        "Пиши простым, аккуратным текстом на языке документа без Markdown-звёздочек, решёток и LaTeX."
+    )
+    answer_text, _ = gemini_parts(
+        [
+            {"inline_data": {"mime_type": "application/pdf", "data": b64}},
+            {"text": prompt},
+        ],
+        system_prompt="Ты подробно и точно выполняешь учебные задания из PDF-документов простым текстом без Markdown.",
+        max_tokens=8192,
+        timeout=65,
+        force_low=True,
+    )
+
+    answers_pdf = render_pdf_pages(answer_text)
+    try:
+        orig_pdf = pymupdf.open(stream=raw_bytes, filetype="pdf")
+        if orig_pdf.is_encrypted:
+            orig_pdf.authenticate("")
+        orig_pdf.insert_pdf(answers_pdf)
+        result_bytes = orig_pdf.tobytes(garbage=3, deflate=True)
+        orig_pdf.close()
+    except Exception:
+        result_bytes = answers_pdf.tobytes(garbage=3, deflate=True)
+
+    answers_pdf.close()
+    return result_bytes, "application/pdf"
+
+
+def check_limit_or_invoice(chat_id, user_id):
+    if not (REDIS_URL and REDIS_TOKEN):
+        return True, False
+    is_pro, _, used, ttl = get_user_status(user_id)
+    if not is_pro and used >= FREE_DAILY_LIMIT:
+        wait_txt = f" Бесплатный лимит обновится через {format_duration(ttl)}." if ttl else ""
+        send_invoice(
+            chat_id,
+            user_id,
+            f"Дневной лимит ({FREE_DAILY_LIMIT} вопросов) исчерпан.{wait_txt} "
+            f"Продли безлимит на 24 часа за {STAR_PRICE} ⭐!",
+        )
+        return False, False
+    return True, is_pro
+
+
+def mark_free_used(chat_id, user_id, is_pro):
+    if REDIS_URL and REDIS_TOKEN and not is_pro:
+        new_used = record_free_usage(user_id)
+        if new_used >= FREE_DAILY_LIMIT:
+            send(
+                chat_id,
+                f"(Это был {FREE_DAILY_LIMIT}-й бесплатный запрос за 24 часа. "
+                f"Продлить безлимит на 24 часа за {STAR_PRICE} ⭐: /buy)",
+            )
+
+
+def handle_document(msg, chat_id, user_id):
+    doc_info = msg["document"]
+    file_name = doc_info.get("file_name", "document")
+    ext = os.path.splitext(file_name)[1].lower()
+    file_size = doc_info.get("file_size", 0)
+
+    if ext not in (".docx", ".pdf"):
+        send(chat_id, "Пока поддерживаются файлы форматов .docx и .pdf.")
+        return
+    if file_size > MAX_FILE_BYTES:
+        send(chat_id, "Файл слишком большой. Отправь документ размером до 10 МБ.")
+        return
+
+    allowed, is_pro = check_limit_or_invoice(chat_id, user_id)
+    if not allowed:
+        return
+
+    tg_post("sendChatAction", {"chat_id": chat_id, "action": "upload_document"})
+    caption = msg.get("caption", "").strip() or "Выполни все задания в этом документе."
+
+    try:
+        raw_bytes = download_tg_file(doc_info["file_id"])
+        if ext == ".docx":
+            out_bytes, mime = process_docx(raw_bytes, caption)
+        else:
+            out_bytes, mime = process_pdf(raw_bytes, caption)
+    except Exception as e:
+        print(f"Document error: {e}")
+        send(chat_id, "Не удалось обработать файл. Проверь формат или попробуй ещё раз.")
+        return
+
+    send_document(
+        chat_id,
+        f"готовый_{file_name}",
+        out_bytes,
+        mime,
+        caption="Готово! Задания выполнены.",
+    )
+    mark_free_used(chat_id, user_id, is_pro)
 
 
 def handle_message(msg):
@@ -238,6 +534,10 @@ def handle_message(msg):
                 )
         return
 
+    if "document" in msg:
+        handle_document(msg, chat_id, user_id)
+        return
+
     text = msg.get("text", "")
     if not text:
         return
@@ -246,7 +546,8 @@ def handle_message(msg):
         send(
             chat_id,
             f"Привет, {name}! Я AI-бот на базе Google Gemini.\n"
-            f"Бесплатно: {FREE_DAILY_LIMIT} вопросов каждые 24 часа.\n"
+            "Отправь вопрос текстом или прикрепи файл .docx / .pdf с заданием!\n"
+            f"Бесплатно: {FREE_DAILY_LIMIT} запросов каждые 24 часа.\n"
             f"Безлимит на 24 часа: {STAR_PRICE} ⭐\n\n"
             "Команды:\n"
             "/status — остаток лимита\n"
@@ -266,7 +567,7 @@ def handle_message(msg):
             extra = f"\nОбновление лимита через {format_duration(ttl)}." if ttl else ""
             send(
                 chat_id,
-                f"Осталось бесплатных вопросов: {left} из {FREE_DAILY_LIMIT}.{extra}\n"
+                f"Осталось бесплатных запросов: {left} из {FREE_DAILY_LIMIT}.{extra}\n"
                 f"Безлимит на 24 часа ({STAR_PRICE} ⭐): /buy",
             )
         return
@@ -282,19 +583,9 @@ def handle_message(msg):
         )
         return
 
-    has_redis = bool(REDIS_URL and REDIS_TOKEN)
-    is_pro = False
-    if has_redis:
-        is_pro, _, used, ttl = get_user_status(user_id)
-        if not is_pro and used >= FREE_DAILY_LIMIT:
-            wait_txt = f" Бесплатный лимит обновится через {format_duration(ttl)}." if ttl else ""
-            send_invoice(
-                chat_id,
-                user_id,
-                f"Дневной лимит ({FREE_DAILY_LIMIT} вопросов) исчерпан.{wait_txt} "
-                f"Продли безлимит на 24 часа за {STAR_PRICE} ⭐!",
-            )
-            return
+    allowed, is_pro = check_limit_or_invoice(chat_id, user_id)
+    if not allowed:
+        return
 
     tg_post("sendChatAction", {"chat_id": chat_id, "action": "typing"})
 
@@ -305,15 +596,8 @@ def handle_message(msg):
         send(chat_id, "Не удалось получить ответ. Попробуй ещё раз через минуту.")
         return
 
-    if has_redis and not is_pro:
-        new_used = record_free_usage(user_id)
-        if new_used >= FREE_DAILY_LIMIT:
-            answer += (
-                f"\n\n(Это был {FREE_DAILY_LIMIT}-й бесплатный вопрос за 24 часа. "
-                f"Продлить на 24 часа за {STAR_PRICE} ⭐: /buy)"
-            )
-
     send(chat_id, answer)
+    mark_free_used(chat_id, user_id, is_pro)
 
 
 class handler(BaseHTTPRequestHandler):
@@ -363,6 +647,7 @@ class handler(BaseHTTPRequestHandler):
             "webhook_url": webhook_url,
             "redis": redis_status,
             "gemini_test": ai_status,
+            "docx_pdf_ready": True,
         })
 
     def do_POST(self):
