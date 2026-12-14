@@ -1,7 +1,7 @@
 [project]
 name = "coffeecode-bot"
 version = "0.1.0"
-dependencies = ["requests"]
+dependencies = ["requests", "python-docx", "pymupdf", "pymupdf-fonts"]
 
 [tool.vercel]
 entrypoint = "api.webhook:handler"
