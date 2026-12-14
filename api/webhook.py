@@ -22,10 +22,10 @@ DAY_SECONDS = 24 * 3600
 STAR_PRICE = 1
 
 MODELS = [
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-4-neon",
+    ("gemini-3.5-flash-lite", "minimal"),
+    ("gemini-3.8-flash", "low"),
+    ("gemini-4-hydrogen", "low"),
+    ("gemini-4-neon", "low"),
 ]
 
 SYSTEM_PROMPT = (
@@ -41,7 +41,7 @@ def redis_cmd(*args):
         REDIS_URL,
         headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
         json=list(args),
-        timeout=10,
+        timeout=8,
     ).json()
     if "error" in r:
         raise RuntimeError(r["error"])
@@ -55,7 +55,7 @@ def redis_pipeline(commands):
         f"{REDIS_URL}/pipeline",
         headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
         json=commands,
-        timeout=10,
+        timeout=8,
     ).json()
     return [item.get("result") for item in res]
 
@@ -118,51 +118,79 @@ def discover_models(headers):
         r = requests.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
             headers=headers,
-            timeout=15,
+            timeout=10,
         ).json()
+        known = {m for m, _ in MODELS}
         found = []
         for m in r.get("models", []):
             if "generateContent" in m.get("supportedGenerationMethods", []):
                 name = m["name"].replace("models/", "")
-                if name not in MODELS and "embedding" not in name and "tts" not in name:
+                if name not in known and "embedding" not in name and "tts" not in name:
                     found.append(name)
-        return found[:5]
+        found.sort(key=lambda n: (0 if "lite" in n or "flash" in n or "hydrogen" in n else 1, n))
+        return [(n, None) for n in found[:5]]
     except Exception:
         return []
 
 
-def gemini(text):
+def call_model(model, level, text, headers):
+    gen_cfg = {"maxOutputTokens": 1024}
+    if level:
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
     body = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"parts": [{"text": text}]}],
-        "generationConfig": {"maxOutputTokens": 1024},
+        "generationConfig": gen_cfg,
     }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    r = requests.post(url, json=body, headers=headers, timeout=15)
+    data = r.json()
+    if "error" in data and level and "thinking" in str(data["error"].get("message", "")).lower():
+        body["generationConfig"] = {"maxOutputTokens": 1024}
+        data = requests.post(url, json=body, headers=headers, timeout=15).json()
+    return data
+
+
+def gemini(text):
     headers = {"x-goog-api-key": GEMINI_KEY}
     errors = []
 
+    candidates = list(MODELS)
+    if REDIS_URL and REDIS_TOKEN:
+        try:
+            cached = redis_cmd("GET", "fast_model")
+            if cached and "|" in cached:
+                cm, cl = cached.split("|", 1)
+                candidates = [(cm, cl or None)] + [p for p in MODELS if p[0] != cm]
+        except Exception:
+            pass
+
     def try_models(model_list):
-        for model in model_list:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for model, level in model_list:
             try:
-                r = requests.post(url, json=body, headers=headers, timeout=25)
-                data = r.json()
+                data = call_model(model, level, text, headers)
                 if "error" in data:
                     errors.append(f"{model}: {data['error'].get('message', data['error'])}")
                     continue
-                return extract_text(data)
+                if REDIS_URL and REDIS_TOKEN:
+                    try:
+                        redis_cmd("SET", "fast_model", f"{model}|{level or ''}", "EX", 3600)
+                    except Exception:
+                        pass
+                return extract_text(data), model
             except Exception as e:
                 errors.append(f"{model}: {e}")
-        return None
+        return None, None
 
-    ans = try_models(MODELS)
+    ans, used_model = try_models(candidates)
     if ans:
-        return ans
+        return ans, used_model
 
     extra = discover_models(headers)
     if extra:
-        ans = try_models(extra)
+        ans, used_model = try_models(extra)
         if ans:
-            return ans
+            return ans, used_model
 
     raise RuntimeError(" | ".join(errors) or "Нет доступных моделей")
 
@@ -171,7 +199,7 @@ def tg_post(method, payload):
     return requests.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
         json=payload,
-        timeout=15,
+        timeout=10,
     ).json()
 
 
@@ -268,8 +296,10 @@ def handle_message(msg):
             )
             return
 
+    tg_post("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+
     try:
-        answer = gemini(text)
+        answer, _ = gemini(text)
     except Exception as e:
         print(f"Gemini error: {e}")
         send(chat_id, "Не удалось получить ответ. Попробуй ещё раз через минуту.")
@@ -310,18 +340,29 @@ class handler(BaseHTTPRequestHandler):
         tg = requests.get(
             f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook",
             params={"url": webhook_url, "drop_pending_updates": "true"},
-            timeout=15,
+            timeout=10,
         ).json()
 
+        redis_status = "NOT CONFIGURED"
+        if REDIS_URL and REDIS_TOKEN:
+            try:
+                redis_cmd("DEL", "fast_model")
+                redis_status = f"OK: {redis_cmd('PING')}"
+            except Exception as e:
+                redis_status = f"ERROR: {e}"
+
+        t0 = time.time()
         try:
-            redis_status = f"OK: {redis_cmd('PING')}" if REDIS_URL and REDIS_TOKEN else "NOT CONFIGURED"
+            ans, model_used = gemini("Ответь одним словом: ОК")
+            ai_status = f"OK ({model_used}, {round(time.time() - t0, 2)}s): {ans}"
         except Exception as e:
-            redis_status = f"ERROR: {e}"
+            ai_status = f"ERROR: {e}"
 
         self._reply(200, {
             "telegram_webhook": tg,
             "webhook_url": webhook_url,
             "redis": redis_status,
+            "gemini_test": ai_status,
         })
 
     def do_POST(self):
